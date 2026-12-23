@@ -1,0 +1,26 @@
+name: Build OBDII CrownVic
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch Redline source (GPL-3.0)
+        run: |
+          git clone --depth 1 https://github.com/lionblaze55/redline.git src
+          cp -r src/. .
+          sed -i 's/>Redline</>OBDII CrownVic</g' app/src/main/res/values/strings.xml || true
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build APK
+        run: gradle :app:assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OBDII-CrownVic-apk
+          path: app/build/outputs/apk/release/*.apk
