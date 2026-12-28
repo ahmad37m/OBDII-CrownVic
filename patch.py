@@ -70,6 +70,481 @@ def open_source_credits():
     return 1
 
 
+CROWNVIC_KOTLIN = r'''package dev.redline.obd.ui.screens
+
+/*
+ * OBDII CrownVic extras (Ahmad's features from OBD-Reader), planted by patch.py:
+ * TPMS car drawing, maintenance reminders, PDF report, whistle audio recording,
+ * and one merged export file. Arabic UI, Redline visual style.
+ */
+import android.Manifest
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import dev.redline.obd.RedlineApp
+import dev.redline.obd.core.ConnState
+import dev.redline.obd.ui.components.NavRow
+import dev.redline.obd.ui.components.Panel
+import dev.redline.obd.ui.components.SectionLabel
+import kotlinx.coroutines.launch
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private fun stamp(): String = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+private fun dayText(ms: Long): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ms))
+
+/** Save bytes to Downloads (MediaStore on API 29+, app external dir below). Returns a label. */
+private fun saveToDownloads(ctx: Context, name: String, mime: String, bytes: ByteArray): String {
+    if (Build.VERSION.SDK_INT >= 29) {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OBDII-CrownVic")
+        }
+        val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: error("تعذر إنشاء الملف في التنزيلات")
+        ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("تعذر كتابة الملف")
+        return "Download/OBDII-CrownVic/$name"
+    }
+    val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "OBDII-CrownVic").apply { mkdirs() }
+    File(dir, name).writeBytes(bytes)
+    return File(dir, name).absolutePath
+}
+
+private fun shareFile(ctx: Context, file: File, mime: String) {
+    val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", file)
+    ctx.startActivity(
+        Intent.createChooser(
+            Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }, "مشاركة",
+        ),
+    )
+}
+
+@Composable
+fun CrownVicContent(app: RedlineApp) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val values by app.obd.values.collectAsState()
+    val state by app.obd.state.collectAsState()
+    val log by app.obd.log.collectAsState()
+    var msg by remember { mutableStateOf<String?>(null) }
+    val connected = state is ConnState.Connected
+
+    fun reportLines(): List<String> {
+        val lines = mutableListOf<String>()
+        lines += "OBDII CrownVic — تقرير فحص"
+        lines += "التاريخ: " + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        lines += "الحالة: " + if (connected) "متصل" else "غير متصل"
+        lines += ""
+        lines += "== القيم الحية =="
+        if (values.isEmpty()) lines += "لا قيم (غير متصل)"
+        values.entries.sortedBy { it.key }.forEach { (k, v) ->
+            lines += k + " = " + String.format(Locale.US, "%.2f", v)
+        }
+        lines += ""
+        lines += "== ضغط الإطارات PSI =="
+        listOf(
+            "أمامي يسار" to "custom.ford-tpms-fl", "أمامي يمين" to "custom.ford-tpms-fr",
+            "خلفي يسار" to "custom.ford-tpms-rl", "خلفي يمين" to "custom.ford-tpms-rr",
+        ).forEach { (label, key) ->
+            lines += label + ": " + (values[key]?.let { String.format(Locale.US, "%.1f", it) } ?: "لا رد")
+        }
+        lines += ""
+        lines += "== سجل الاتصال (آخر 200 سطر) =="
+        log.takeLast(200).forEach { lines += it.clock + " " + it.kind.name + " " + it.text }
+        return lines
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+        SectionLabel("ضغط الإطارات")
+        Panel { TpmsDrawing(values) }
+        Text(
+            "ترتيب المواضع افتراضي حتى أول قراءة حقيقية تقارنها بمقياس يدوي.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(4.dp, 8.dp),
+        )
+
+        SectionLabel("تذكير الصيانة")
+        Panel(padding = false) { MaintenanceList(ctx) }
+
+        SectionLabel("التقارير والملفات")
+        Panel {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    scope.launch {
+                        msg = runCatching {
+                            val name = "OBDII-CrownVic-" + stamp() + ".pdf"
+                            "حُفظ التقرير: " + saveToDownloads(ctx, name, "application/pdf", makePdf(reportLines()))
+                        }.getOrElse { "فشل حفظ PDF: " + it.message }
+                    }
+                }) { Text("تقرير PDF") }
+                OutlinedButton(onClick = {
+                    scope.launch {
+                        msg = runCatching {
+                            val name = "OBDII-CrownVic-" + stamp() + "-all.txt"
+                            val text = reportLines().joinToString("\n")
+                            val where = saveToDownloads(ctx, name, "text/plain", text.toByteArray(Charsets.UTF_8))
+                            val share = File(ctx.cacheDir, name).apply { writeText(text) }
+                            shareFile(ctx, share, "text/plain")
+                            "حُفظ الملف الشامل: $where"
+                        }.getOrElse { "فشل الملف الشامل: " + it.message }
+                    }
+                }) { Text("ملف واحد شامل") }
+            }
+            Text(
+                "الملف الشامل يجمع القيم الحية وضغط الإطارات وسجل الاتصال في ملف واحد للمشاركة.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+
+        SectionLabel("تسجيل صوت الصفير")
+        Panel { AudioRecorder(ctx) { msg = it } }
+
+        msg?.let {
+            Spacer(Modifier.height(12.dp))
+            Text(it, style = MaterialTheme.typography.bodyMedium)
+        }
+        Spacer(Modifier.height(32.dp))
+    }
+}
+
+// ------------------------------------------------------------------ TPMS drawing
+
+@Composable
+private fun TpmsDrawing(values: Map<String, Double>) {
+    val fl = values["custom.ford-tpms-fl"]
+    val fr = values["custom.ford-tpms-fr"]
+    val rl = values["custom.ford-tpms-rl"]
+    val rr = values["custom.ford-tpms-rr"]
+    val body = MaterialTheme.colorScheme.surfaceContainerHigh
+    val outline = MaterialTheme.colorScheme.outline
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TireLabel("أمامي يسار", fl)
+            TireLabel("أمامي يمين", fr)
+        }
+        Box(Modifier.size(width = 150.dp, height = 260.dp)) {
+            Canvas(Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                // tires
+                val tireW = w * 0.16f
+                val tireH = h * 0.18f
+                listOf(
+                    Offset(0f, h * 0.08f), Offset(w - tireW, h * 0.08f),
+                    Offset(0f, h * 0.74f), Offset(w - tireW, h * 0.74f),
+                ).forEach { o ->
+                    drawRoundRect(Color(0xFF222222), o, Size(tireW, tireH), CornerRadius(8f, 8f))
+                }
+                // body
+                drawRoundRect(
+                    body, Offset(w * 0.18f, h * 0.02f), Size(w * 0.64f, h * 0.96f), CornerRadius(36f, 36f),
+                )
+                drawRoundRect(
+                    outline, Offset(w * 0.18f, h * 0.02f), Size(w * 0.64f, h * 0.96f), CornerRadius(36f, 36f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f),
+                )
+                // windshield + rear window
+                drawRoundRect(outline, Offset(w * 0.26f, h * 0.20f), Size(w * 0.48f, h * 0.10f), CornerRadius(12f, 12f))
+                drawRoundRect(outline, Offset(w * 0.26f, h * 0.70f), Size(w * 0.48f, h * 0.08f), CornerRadius(12f, 12f))
+            }
+            Text(
+                "Crown Victoria",
+                Modifier.align(Alignment.Center),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TireLabel("خلفي يسار", rl)
+            TireLabel("خلفي يمين", rr)
+        }
+    }
+}
+
+@Composable
+private fun TireLabel(label: String, psi: Double?) {
+    val ok = psi != null && psi in 28.0..40.0
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(110.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium)
+        Text(
+            psi?.let { String.format(Locale.US, "%.1f PSI", it) } ?: "لا رد",
+            style = MaterialTheme.typography.titleMedium,
+            color = when {
+                psi == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                ok -> Color(0xFF4CAF50)
+                else -> MaterialTheme.colorScheme.error
+            },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ maintenance
+
+private val MAINTENANCE_ITEMS = listOf(
+    "oil" to "زيت المحرك والفلتر",
+    "air" to "فلتر الهواء",
+    "plugs" to "البواجي",
+    "trans" to "زيت القير",
+    "coolant" to "ماء الرديتر",
+    "brake" to "زيت الفرامل",
+)
+
+@Composable
+private fun MaintenanceList(ctx: Context) {
+    val prefs = remember { ctx.getSharedPreferences("crownvic_maintenance", Context.MODE_PRIVATE) }
+    var tick by remember { mutableStateOf(0) }
+    var editing by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val now = System.currentTimeMillis()
+    Column {
+        MAINTENANCE_ITEMS.forEachIndexed { i, (key, label) ->
+            if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            val due = prefs.getLong(key, 0L)
+            val status = when {
+                due == 0L -> "غير مضبوط — اضغط للضبط"
+                due >= now -> "المتبقي " + ((due - now) / 86400000L) + " يوم (" + dayText(due) + ")"
+                else -> "متأخر " + ((now - due) / 86400000L) + " يوم (" + dayText(due) + ")"
+            }
+            NavRow(label, status) { editing = key to label }
+        }
+    }
+    editing?.let { (key, label) ->
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(label) },
+            text = {
+                Column {
+                    listOf(30, 90, 180, 365).forEach { days ->
+                        TextButton(onClick = {
+                            prefs.edit().putLong(key, System.currentTimeMillis() + days * 86400000L).apply()
+                            tick++; editing = null
+                        }) { Text("بعد $days يوم") }
+                    }
+                    TextButton(onClick = {
+                        prefs.edit().remove(key).apply()
+                        tick++; editing = null
+                    }) { Text("إلغاء الضبط") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("إغلاق") } },
+        )
+    }
+    // tick read to recompose after edits
+    if (tick < 0) Text("")
+}
+
+// ------------------------------------------------------------------ PDF
+
+private fun makePdf(lines: List<String>): ByteArray {
+    val doc = PdfDocument()
+    val paint = Paint().apply { textSize = 13f }
+    val titlePaint = Paint().apply { textSize = 18f; isFakeBoldText = true }
+    val perPage = 48
+    lines.chunked(perPage).forEachIndexed { pageIndex, chunk ->
+        val page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, pageIndex + 1).create())
+        var y = 56f
+        chunk.forEachIndexed { i, line ->
+            page.canvas.drawText(line.take(110), 40f, y, if (pageIndex == 0 && i == 0) titlePaint else paint)
+            y += 16f
+        }
+        doc.finishPage(page)
+    }
+    val out = java.io.ByteArrayOutputStream()
+    doc.writeTo(out)
+    doc.close()
+    return out.toByteArray()
+}
+
+// ------------------------------------------------------------------ audio
+
+@Composable
+private fun AudioRecorder(ctx: Context, onMsg: (String) -> Unit) {
+    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var startedAt by remember { mutableStateOf(0L) }
+    var elapsed by remember { mutableStateOf(0L) }
+    var outFile by remember { mutableStateOf<File?>(null) }
+    val scope = rememberCoroutineScope()
+
+    fun stop() {
+        val r = recorder ?: return
+        runCatching { r.stop() }
+        runCatching { r.release() }
+        recorder = null
+        val f = outFile
+        if (f != null && f.exists() && f.length() > 0) {
+            scope.launch {
+                onMsg(
+                    runCatching {
+                        "حُفظ التسجيل: " + saveToDownloads(ctx, f.name, "audio/mp4", f.readBytes())
+                    }.getOrElse { "حُفظ التسجيل في: " + f.absolutePath },
+                )
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { recorder?.stop() }
+            runCatching { recorder?.release() }
+        }
+    }
+
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) onMsg("يحتاج التسجيل إذن الميكروفون")
+    }
+
+    Column {
+        Text(
+            "سجّل صوت الصفير من داخل المقصورة، ويُحفظ في التنزيلات مع ملفات الجلسة.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (recorder == null) {
+                Button(onClick = {
+                    if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        permission.launch(Manifest.permission.RECORD_AUDIO)
+                        return@Button
+                    }
+                    runCatching {
+                        val dir = File(ctx.cacheDir, "crownvic-audio").apply { mkdirs() }
+                        val f = File(dir, "whistle-" + stamp() + ".m4a")
+                        @Suppress("DEPRECATION")
+                        val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else MediaRecorder()
+                        r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                        r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                        r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                        r.setOutputFile(f.absolutePath)
+                        r.prepare()
+                        r.start()
+                        outFile = f
+                        recorder = r
+                        startedAt = System.currentTimeMillis()
+                        elapsed = 0L
+                    }.onFailure { onMsg("فشل بدء التسجيل: " + it.message) }
+                }) { Text("بدء التسجيل") }
+            } else {
+                Button(onClick = { stop() }) { Text("إيقاف وحفظ") }
+                Text(
+                    "جارٍ التسجيل… " + String.format(Locale.US, "%02d:%02d", elapsed / 60, elapsed % 60),
+                    color = MaterialTheme.colorScheme.error,
+                )
+                androidx.compose.runtime.LaunchedEffect(recorder) {
+                    while (recorder != null) {
+                        elapsed = (System.currentTimeMillis() - startedAt) / 1000
+                        kotlinx.coroutines.delay(500)
+                    }
+                }
+            }
+        }
+    }
+}
+'''
+
+def plant_crownvic():
+    """Plant CrownVic.kt (TPMS drawing, maintenance, PDF, audio, merged file),
+    hook it into More tab, and add RECORD_AUDIO permission. Idempotent."""
+    count = 0
+    target = ROOT / "app/src/main/java/dev/redline/obd/ui/screens/CrownVic.kt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists() or target.read_text() != CROWNVIC_KOTLIN:
+        target.write_text(CROWNVIC_KOTLIN)
+        count += 1
+    more = ROOT / "app/src/main/java/dev/redline/obd/ui/screens/More.kt"
+    if more.exists():
+        s = more.read_text()
+        if "Sub.CROWN" not in s:
+            s = s.replace("INTEGRATIONS }", "INTEGRATIONS, CROWN }", 1)
+            s = s.replace(
+                "        Sub.NONE -> {}",
+                '        Sub.CROWN -> return SubPage("OBDII CrownVic", { sub = Sub.NONE }) { CrownVicContent(app) }\n        Sub.NONE -> {}',
+                1,
+            )
+            nav = (
+                '        SectionLabel("OBDII CrownVic")\n'
+                '        Panel(padding = false) {\n'
+                '            NavRow("مميزات CrownVic", "ضغط الإطارات، صيانة، تقرير PDF، تسجيل صوت، ملف شامل") { sub = Sub.CROWN }\n'
+                '        }\n'
+            )
+            for anchor in ('        SectionLabel("التطبيق")', '        SectionLabel("App")'):
+                if anchor in s:
+                    s = s.replace(anchor, nav + anchor, 1)
+                    break
+            more.write_text(s)
+            count += 1
+    manifest = ROOT / "app/src/main/AndroidManifest.xml"
+    if manifest.exists():
+        s = manifest.read_text()
+        if "RECORD_AUDIO" not in s:
+            s = s.replace(
+                '<uses-permission android:name="android.permission.INTERNET" />',
+                '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />',
+                1,
+            )
+            manifest.write_text(s)
+            count += 1
+    return count
+
+
 def main():
     total = 0; changed = []
     models = ROOT / "app/src/main/java/dev/redline/obd/core/data/Models.kt"
@@ -95,7 +570,7 @@ def main():
                 s = s.replace(old, '"' + ar + '"'); cnt += c
         if s != orig:
             p.write_text(s); total += cnt; changed.append(str(p.relative_to(ROOT)))
-    extra = seed_ford_pids() + arabic_dtc() + open_source_credits()
+    extra = seed_ford_pids() + arabic_dtc() + open_source_credits() + plant_crownvic()
     print(f"patch: {total} replacements in {len(changed)} files, plus {extra} CrownVic features")
     for f in changed: print(" -", f)
     return 0
