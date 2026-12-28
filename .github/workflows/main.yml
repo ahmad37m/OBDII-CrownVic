@@ -8,11 +8,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Fetch Redline source (GPL-3.0)
+      - name: Fetch Redline source (GPL-3.0) and apply Arabic patch
         run: |
+          cp patch.py /tmp/patch.py
           git clone --depth 1 https://github.com/lionblaze55/redline.git src
           cp -r src/. .
-          sed -i 's/>Redline</>OBDII CrownVic</g' app/src/main/res/values/strings.xml || true
+          python3 /tmp/patch.py
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
