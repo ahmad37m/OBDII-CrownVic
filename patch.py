@@ -131,6 +131,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import dev.redline.obd.RedlineApp
 import dev.redline.obd.core.ConnState
+import dev.redline.obd.core.obd.Dtc
+import androidx.compose.runtime.LaunchedEffect
 import dev.redline.obd.ui.components.NavRow
 import dev.redline.obd.ui.components.Panel
 import dev.redline.obd.ui.components.SectionLabel
@@ -182,13 +184,42 @@ fun CrownVicContent(app: RedlineApp) {
     val state by app.obd.state.collectAsState()
     val log by app.obd.log.collectAsState()
     var msg by remember { mutableStateOf<String?>(null) }
+    var codes by remember { mutableStateOf<List<Dtc>?>(null) }
+    var lastReading by remember { mutableStateOf<Long?>(null) }
     val connected = state is ConnState.Connected
+    // Poll Ford custom PIDs (transmission temp + TPMS) while this screen is open.
+    DisposableEffect(Unit) {
+        app.obd.subscribe("crownvic", setOf(
+            "custom.ford-tft", "custom.ford-tpms-fl", "custom.ford-tpms-fr",
+            "custom.ford-tpms-rl", "custom.ford-tpms-rr",
+        ))
+        onDispose { app.obd.unsubscribe("crownvic") }
+    }
+    LaunchedEffect(values, connected) {
+        if (connected && values.keys.any { it.startsWith("01.") || it.startsWith("custom.") }) {
+            lastReading = System.currentTimeMillis()
+        }
+    }
+    suspend fun fetchCodes(): List<Dtc>? =
+        if (connected) runCatching { app.obd.readDtcs() }.getOrNull()?.also { codes = it } else codes
 
-    fun reportLines(): List<String> {
+    fun reportLines(dtcs: List<Dtc>? = codes): List<String> {
         val lines = mutableListOf<String>()
         lines += "OBDII CrownVic — تقرير فحص"
         lines += "التاريخ: " + SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-        lines += "الحالة: " + if (connected) "متصل" else "غير متصل"
+        lines += "الحالة: " + if (connected) "متصل — القيم أدناه حية" else "غير متصل — القيم أدناه آخر ما سُجّل قبل قطع الاتصال، ليست حية"
+        lines += "وقت آخر قراءة: " + (lastReading?.let {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(it))
+        } ?: "غير معروف")
+        lines += ""
+        lines += "== أكواد الأعطال =="
+        when {
+            dtcs == null -> lines += if (connected) "تعذرت قراءة الأعطال" else "لم تُقرأ (غير متصل وقت إنشاء التقرير)"
+            dtcs.isEmpty() -> lines += "لا أكواد أعطال"
+            else -> dtcs.forEach { d ->
+                lines += d.code + " (" + d.kind.label + ", " + d.ecu + "): " + d.description
+            }
+        }
         lines += ""
         lines += "== القيم الحية =="
         if (values.isEmpty()) lines += "لا قيم (غير متصل)"
@@ -219,6 +250,24 @@ fun CrownVicContent(app: RedlineApp) {
             modifier = Modifier.padding(4.dp, 8.dp),
         )
 
+        SectionLabel("أكواد الأعطال")
+        Panel {
+            Button(onClick = {
+                scope.launch {
+                    msg = if (!connected) "غير متصل — صِل القطعة أولاً"
+                    else fetchCodes()?.let { if (it.isEmpty()) "لا أكواد أعطال" else "وُجد " + it.size + " كود عطل" }
+                        ?: "تعذرت قراءة الأعطال"
+                }
+            }) { Text("قراءة أكواد الأعطال الآن") }
+            codes?.forEach { d ->
+                Text(d.code + " (" + d.kind.label + "): " + d.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 6.dp))
+            }
+            if (codes?.isEmpty() == true) Text("لا أكواد أعطال",
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
+        }
+
         SectionLabel("تذكير الصيانة")
         Panel(padding = false) { MaintenanceList(ctx) }
 
@@ -229,7 +278,7 @@ fun CrownVicContent(app: RedlineApp) {
                     scope.launch {
                         msg = runCatching {
                             val name = "OBDII-CrownVic-" + stamp() + ".pdf"
-                            "حُفظ التقرير: " + saveToDownloads(ctx, name, "application/pdf", makePdf(reportLines()))
+                            "حُفظ التقرير: " + saveToDownloads(ctx, name, "application/pdf", makePdf(reportLines(fetchCodes())))
                         }.getOrElse { "فشل حفظ PDF: " + it.message }
                     }
                 }) { Text("تقرير PDF") }
@@ -237,7 +286,7 @@ fun CrownVicContent(app: RedlineApp) {
                     scope.launch {
                         msg = runCatching {
                             val name = "OBDII-CrownVic-" + stamp() + "-all.txt"
-                            val text = reportLines().joinToString("\n")
+                            val text = reportLines(fetchCodes()).joinToString("\n")
                             val where = saveToDownloads(ctx, name, "text/plain", text.toByteArray(Charsets.UTF_8))
                             val share = File(ctx.cacheDir, name).apply { writeText(text) }
                             shareFile(ctx, share, "text/plain")
@@ -545,6 +594,19 @@ def plant_crownvic():
     return count
 
 
+def poll_ford_while_recording():
+    """Ford custom PIDs are polled during any recorded drive, so they land in the CSV."""
+    f = ROOT / "app/src/main/java/dev/redline/obd/core/ObdManager.kt"
+    if not f.exists(): return 0
+    s = f.read_text()
+    old = "return Plan(fast, slow, customs.filter { it.key in all })"
+    new = ("return Plan(fast, slow, customs.filter { it.key in all || "
+           "(recorder != null && it.key.startsWith(\"custom.ford-\")) })")
+    if old not in s: return 0
+    f.write_text(s.replace(old, new, 1))
+    return 1
+
+
 def main():
     total = 0; changed = []
     models = ROOT / "app/src/main/java/dev/redline/obd/core/data/Models.kt"
@@ -570,7 +632,7 @@ def main():
                 s = s.replace(old, '"' + ar + '"'); cnt += c
         if s != orig:
             p.write_text(s); total += cnt; changed.append(str(p.relative_to(ROOT)))
-    extra = seed_ford_pids() + arabic_dtc() + open_source_credits() + plant_crownvic()
+    extra = seed_ford_pids() + arabic_dtc() + open_source_credits() + plant_crownvic() + poll_ford_while_recording()
     print(f"patch: {total} replacements in {len(changed)} files, plus {extra} CrownVic features")
     for f in changed: print(" -", f)
     return 0
